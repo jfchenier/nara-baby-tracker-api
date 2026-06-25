@@ -64,12 +64,25 @@ class NaraAPI:
                 
         print(f"Authenticated successfully! UID: {self.uid}, Family: {self.family_key}, Child: {self.child_key}")
 
+    def login(self):
+        self._authenticate()
+
+    def _do_request(self, method, url, **kwargs):
+        import re
+        res = requests.request(method, url, **kwargs)
+        if res.status_code == 401:
+            print("Token expired, re-authenticating...")
+            self.login()
+            url = re.sub(r'auth=[^&]+', f'auth={self.id_token}', url)
+            if 'headers' in kwargs and 'Authorization' in kwargs['headers']:
+                kwargs['headers']['Authorization'] = f"Bearer {self.id_token}"
+            res = requests.request(method, url, **kwargs)
+        res.raise_for_status()
+        return res
+
     def get_data(self):
         """
-        Fetches all historical activities by triggering a sync with the backend datastore.
-        
-        Returns:
-            dict: A dictionary of all tracked activities keyed by their track_id.
+        Fetches all the recent activities from the Nara cloud functions sync endpoint.
         """
         payload = {
             "data": {
@@ -78,10 +91,11 @@ class NaraAPI:
                 "prevSyncKey": None
             }
         }
-        res = requests.post(self.CF_URL, json=payload, headers={"Authorization": f"Bearer {self.id_token}"})
-        if res.status_code == 200:
-            return res.json().get("result", {}).get("trackz", {})
-        return {}
+        res = self._do_request("POST", self.CF_URL, json=payload, headers={"Authorization": f"Bearer {self.id_token}"})
+        
+        data = res.json()
+        tracks = data.get("result", {}).get("data", {}).get("trackz", {})
+        return tracks
 
     def stream_activities(self, callback):
         """
@@ -98,6 +112,12 @@ class NaraAPI:
         headers = {'Accept': 'text/event-stream'}
         
         res = requests.get(url, headers=headers, stream=True)
+        if res.status_code == 401:
+            print("SSE Stream got 401, re-authenticating...")
+            self.login()
+            url = f"{self.DB_URL}/familyz/{self.family_key}/trackz.json?auth={self.id_token}&orderBy=\"updateDt\"&startAt={now_ms}"
+            res = requests.get(url, headers=headers, stream=True)
+            
         if res.status_code != 200:
             raise Exception(f"Failed to connect to stream: {res.text}")
             
@@ -128,12 +148,16 @@ class NaraAPI:
                         # If it's the initial payload, the path is "/" and data is a dict of the matched items.
                         if path_val == "/":
                             if isinstance(data_val, dict):
-                                for key, item in data_val.items():
-                                    if isinstance(item, dict) and "type" in item:
-                                        callback(item)
-                        else:
-                            # Incremental update.
-                            if isinstance(data_val, dict) and "type" in data_val:
+                                for key, track in data_val.items():
+                                    if isinstance(track, dict):
+                                        track["key"] = key
+                                        callback(track)
+                        elif path_val.startswith("/"):
+                            # A specific track was updated. e.g. path="/-OvkXYZ"
+                            # The key is the path without the leading slash.
+                            if isinstance(data_val, dict):
+                                track_id = path_val[1:]
+                                data_val["key"] = track_id
                                 callback(data_val)
                                 
                 except json.JSONDecodeError:
@@ -168,42 +192,44 @@ class NaraAPI:
         
         # 1. Write the persistent data to Realtime DB (failsafe)
         path_trackz = f"/familyz/{self.family_key}/trackz/{track_id}.json"
-        requests.put(f"{self.DB_URL}{path_trackz}?auth={self.id_token}", json=payload)
+        self._do_request("PUT", f"{self.DB_URL}{path_trackz}?auth={self.id_token}", json=payload)
             
         # 2. Write to instreamz to trigger real-time app sync via cloud functions
         sync_group = self._generate_id()
         path_instreamz = f"/instreamz/familyz/{self.family_key}/trackz/{self.uid}/{sync_group}/value/{track_id}.json"
-        res2 = requests.put(f"{self.DB_URL}{path_instreamz}?auth={self.id_token}", json=payload)
+        self._do_request("PUT", f"{self.DB_URL}{path_instreamz}?auth={self.id_token}", json=payload)
         
-        if res2.status_code != 200:
-            raise Exception(f"Failed to push activity to sync queue: {res2.text}")
-            
         return track_id
 
     def get_track(self, track_id):
-        """Fetches a specific track from Firebase."""
+        """
+        Fetches a specific track from Firebase.
+        """
         path = f"/familyz/{self.family_key}/trackz/{track_id}.json"
-        res = requests.get(f"{self.DB_URL}{path}?auth={self.id_token}")
+        res = self._do_request("GET", f"{self.DB_URL}{path}?auth={self.id_token}")
         if res.status_code == 200:
-            return res.json()
+            track = res.json()
+            if track:
+                track["key"] = track_id
+            return track
         return None
 
     def patch_activity(self, track_id, updates):
         """
-        Updates specific fields of an existing track without overwriting it,
+        Applies a partial update to an existing track in Realtime DB,
         then pushes the full updated track to the instreamz sync queue.
         """
         path_trackz = f"/familyz/{self.family_key}/trackz/{track_id}.json"
-        res = requests.patch(f"{self.DB_URL}{path_trackz}?auth={self.id_token}", json=updates)
-        if res.status_code != 200:
-            raise Exception(f"Failed to patch track: {res.text}")
-            
+        self._do_request("PATCH", f"{self.DB_URL}{path_trackz}?auth={self.id_token}", json=updates)
+        
+        # We need to write to instreamz to trigger the cloud functions too.
+        # instreamz expects the FULL object to be pushed, not just the patch!
         # Fetch the complete updated track and push to instreamz
         full_track = self.get_track(track_id)
         if full_track:
             sync_group = self._generate_id()
             path_instreamz = f"/instreamz/familyz/{self.family_key}/trackz/{self.uid}/{sync_group}/value/{track_id}.json"
-            requests.put(f"{self.DB_URL}{path_instreamz}?auth={self.id_token}", json=full_track)
+            self._do_request("PUT", f"{self.DB_URL}{path_instreamz}?auth={self.id_token}", json=full_track)
             
         return track_id
 
