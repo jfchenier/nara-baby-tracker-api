@@ -180,6 +180,33 @@ class NaraAPI:
             
         return track_id
 
+    def get_track(self, track_id):
+        """Fetches a specific track from Firebase."""
+        path = f"/familyz/{self.family_key}/trackz/{track_id}.json"
+        res = requests.get(f"{self.DB_URL}{path}?auth={self.id_token}")
+        if res.status_code == 200:
+            return res.json()
+        return None
+
+    def patch_activity(self, track_id, updates):
+        """
+        Updates specific fields of an existing track without overwriting it,
+        then pushes the full updated track to the instreamz sync queue.
+        """
+        path_trackz = f"/familyz/{self.family_key}/trackz/{track_id}.json"
+        res = requests.patch(f"{self.DB_URL}{path_trackz}?auth={self.id_token}", json=updates)
+        if res.status_code != 200:
+            raise Exception(f"Failed to patch track: {res.text}")
+            
+        # Fetch the complete updated track and push to instreamz
+        full_track = self.get_track(track_id)
+        if full_track:
+            sync_group = self._generate_id()
+            path_instreamz = f"/instreamz/familyz/{self.family_key}/trackz/{self.uid}/{sync_group}/value/{track_id}.json"
+            requests.put(f"{self.DB_URL}{path_instreamz}?auth={self.id_token}", json=full_track)
+            
+        return track_id
+
     def log_activity(self, track_type, begin_dt=None, end_dt=None, track_id=None, **kwargs):
         """
         Low-level method to push any activity using the Firebase JSON schema.
@@ -263,6 +290,245 @@ class NaraAPI:
             payload["breastRightDuration"] = int(duration_ms / 2)
             
         return self.log_activity("FEED", begin_dt=begin_dt, **payload, **kwargs)
+
+    def start_breast_feed(self, side="LEFT"):
+        """
+        Starts a new stateful breast feed timer.
+        Returns the track_id.
+        """
+        side = side.upper()
+        now = int(time.time() * 1000)
+        payload = {
+            "feedType": "BREAST",
+            "breastBeginSide": side,
+            "breastEndSide": side,
+            "breastLeftDuration": 0,
+            "breastRightDuration": 0,
+            "breastLeftBeginDt": now if side == "LEFT" else None,
+            "breastRightBeginDt": now if side == "RIGHT" else None,
+        }
+        return self.log_activity("FEED", begin_dt=now, **payload)
+
+    def pause_breast_feed(self, track_id):
+        """
+        Pauses an active breast feed timer, saving the elapsed time.
+        """
+        track = self.get_track(track_id)
+        if not track:
+            return False
+            
+        now = int(time.time() * 1000)
+        updates = {"updateDt": now}
+        
+        if track.get("breastLeftBeginDt"):
+            elapsed = now - track["breastLeftBeginDt"]
+            updates["breastLeftDuration"] = track.get("breastLeftDuration", 0) + elapsed
+            updates["breastLeftBeginDt"] = None
+            
+        if track.get("breastRightBeginDt"):
+            elapsed = now - track["breastRightBeginDt"]
+            updates["breastRightDuration"] = track.get("breastRightDuration", 0) + elapsed
+            updates["breastRightBeginDt"] = None
+            
+        self.patch_activity(track_id, updates)
+        return True
+
+    def resume_breast_feed(self, track_id, side=None):
+        """
+        Resumes a paused breast feed timer, or switches sides dynamically.
+        """
+        track = self.get_track(track_id)
+        if not track:
+            return False
+            
+        now = int(time.time() * 1000)
+        updates = {"updateDt": now}
+        
+        # Determine the current active side if we are already running
+        running_side = None
+        if track.get("breastLeftBeginDt"):
+            running_side = "LEFT"
+        elif track.get("breastRightBeginDt"):
+            running_side = "RIGHT"
+            
+        # If no side provided, just resume the last side we were on. If we don't know, default to LEFT.
+        target_side = side.upper() if side else (running_side or track.get("breastEndSide", "LEFT"))
+        
+        # If we were actively running on a DIFFERENT side, we must pause it first to aggregate time
+        if running_side and running_side != target_side:
+            elapsed = now - track[f"breast{running_side.capitalize()}BeginDt"]
+            updates[f"breast{running_side.capitalize()}Duration"] = track.get(f"breast{running_side.capitalize()}Duration", 0) + elapsed
+            updates[f"breast{running_side.capitalize()}BeginDt"] = None
+            
+        updates[f"breast{target_side.capitalize()}BeginDt"] = now
+        updates["breastEndSide"] = target_side
+        
+        self.patch_activity(track_id, updates)
+        return True
+
+    def stop_breast_feed(self, track_id):
+        """
+        Stops the active feed timer, finalizes durations, and removes the timer state.
+        """
+        track = self.get_track(track_id)
+        if not track:
+            return False
+            
+        now = int(time.time() * 1000)
+        updates = {
+            "endDt": now,
+            "updateDt": now,
+            "breastLeftBeginDt": None,
+            "breastRightBeginDt": None
+        }
+        
+        # Finalize left side
+        if track.get("breastLeftBeginDt"):
+            elapsed = now - track["breastLeftBeginDt"]
+            updates["breastLeftDuration"] = track.get("breastLeftDuration", 0) + elapsed
+            updates["breastEndSide"] = "LEFT"
+            
+        # Finalize right side
+        if track.get("breastRightBeginDt"):
+            elapsed = now - track["breastRightBeginDt"]
+            updates["breastRightDuration"] = track.get("breastRightDuration", 0) + elapsed
+            updates["breastEndSide"] = "RIGHT"
+                
+        self.patch_activity(track_id, updates)
+        return True
+
+    def start_sleep(self):
+        """
+        Starts an active, real-time sleep timer.
+        Returns the track_id.
+        """
+        now = int(time.time() * 1000)
+        payload = {
+            "type": "SLEEP",
+            "endDt": None
+        }
+        return self.log_activity("SLEEP", begin_dt=now, **payload)
+
+    def stop_sleep(self, track_id):
+        """
+        Stops an active sleep timer.
+        """
+        now = int(time.time() * 1000)
+        updates = {
+            "endDt": now,
+            "updateDt": now
+        }
+        self.patch_activity(track_id, updates)
+        return True
+
+    def start_pump(self, side="LEFT"):
+        """
+        Starts an active, real-time pump timer.
+        Returns the track_id.
+        """
+        side = side.upper()
+        now = int(time.time() * 1000)
+        payload = {
+            "type": "PUMP",
+            "breastBoth": False,
+            "endDt": now,
+            "breastLeftDuration": 0,
+            "breastRightDuration": 0,
+            "breastLeftBeginDt": now if side == "LEFT" else None,
+            "breastRightBeginDt": now if side == "RIGHT" else None,
+        }
+        return self.log_activity("PUMP", begin_dt=now, **payload)
+
+    def pause_pump(self, track_id):
+        """
+        Pauses an active pump timer.
+        """
+        track = self.get_track(track_id)
+        if not track:
+            return False
+            
+        now = int(time.time() * 1000)
+        updates = {"updateDt": now, "endDt": now}
+        
+        if track.get("breastLeftBeginDt"):
+            elapsed = now - track["breastLeftBeginDt"]
+            updates["breastLeftDuration"] = track.get("breastLeftDuration", 0) + elapsed
+            updates["breastLeftBeginDt"] = None
+            
+        if track.get("breastRightBeginDt"):
+            elapsed = now - track["breastRightBeginDt"]
+            updates["breastRightDuration"] = track.get("breastRightDuration", 0) + elapsed
+            updates["breastRightBeginDt"] = None
+            
+        self.patch_activity(track_id, updates)
+        return True
+
+    def resume_pump(self, track_id, side=None):
+        """
+        Resumes a paused pump timer, or switches sides dynamically.
+        """
+        track = self.get_track(track_id)
+        if not track:
+            return False
+            
+        now = int(time.time() * 1000)
+        updates = {"updateDt": now, "endDt": now}
+        
+        running_side = None
+        if track.get("breastLeftBeginDt"):
+            running_side = "LEFT"
+        elif track.get("breastRightBeginDt"):
+            running_side = "RIGHT"
+            
+        target_side = side.upper() if side else (running_side or "LEFT")
+        
+        if running_side and running_side != target_side:
+            elapsed = now - track[f"breast{running_side.capitalize()}BeginDt"]
+            updates[f"breast{running_side.capitalize()}Duration"] = track.get(f"breast{running_side.capitalize()}Duration", 0) + elapsed
+            updates[f"breast{running_side.capitalize()}BeginDt"] = None
+            
+        updates[f"breast{target_side.capitalize()}BeginDt"] = now
+        self.patch_activity(track_id, updates)
+        return True
+
+    def stop_pump(self, track_id, left_vol_floz=0, right_vol_floz=0):
+        """
+        Stops the active pump timer and logs the final volume.
+        """
+        track = self.get_track(track_id)
+        if not track:
+            return False
+            
+        now = int(time.time() * 1000)
+        updates = {
+            "endDt": now,
+            "updateDt": now,
+            "breastLeftBeginDt": None,
+            "breastRightBeginDt": None
+        }
+        
+        if track.get("breastLeftBeginDt"):
+            elapsed = now - track["breastLeftBeginDt"]
+            updates["breastLeftDuration"] = track.get("breastLeftDuration", 0) + elapsed
+            
+        if track.get("breastRightBeginDt"):
+            elapsed = now - track["breastRightBeginDt"]
+            updates["breastRightDuration"] = track.get("breastRightDuration", 0) + elapsed
+            
+        if left_vol_floz > 0:
+            updates["breastLeftVolumeNum"] = left_vol_floz
+            updates["breastLeftVolumeBase"] = 1
+            updates["breastLeftVolumeExp"] = 0
+            updates["breastLeftVolumeUnit"] = "FLOZ"
+            
+        if right_vol_floz > 0:
+            updates["breastRightVolumeNum"] = right_vol_floz
+            updates["breastRightVolumeBase"] = 1
+            updates["breastRightVolumeExp"] = 0
+            updates["breastRightVolumeUnit"] = "FLOZ"
+                
+        self.patch_activity(track_id, updates)
+        return True
 
     def log_bottle_feed(self, breast_milk=True, volume_floz=0, formula_name=None, begin_dt=None, **kwargs):
         """
@@ -576,162 +842,4 @@ class NaraAPI:
 
     # --- TIMER MANAGEMENT ---
 
-    def _load_timers(self):
-        if os.path.exists(self.TIMERS_FILE):
-            with open(self.TIMERS_FILE, 'r') as f:
-                return json.load(f)
-        return {}
-
-    def _save_timers(self, timers):
-        with open(self.TIMERS_FILE, 'w') as f:
-            json.dump(timers, f, indent=2)
-
-    def start_feed(self, side="LEFT"):
-        """
-        Starts a local breast feed timer.
-        
-        Args:
-            side (str, optional): The side of the breast ("LEFT", "RIGHT", or "BOTH"). Defaults to "LEFT".
-            
-        Returns:
-            dict: The current feed timer data.
-        """
-        VALID_SIDES = ["LEFT", "RIGHT", "BOTH"]
-        if side.upper() not in VALID_SIDES:
-            raise ValueError(f"Invalid side: '{side}'. Must be one of {VALID_SIDES}.")
-        side = side.upper()
-        
-        timers = self._load_timers()
-        if "feed" in timers:
-            print("A feed is already currently running!")
-            return timers["feed"]
-            
-        timers["feed"] = {
-            "side": side,
-            "begin_dt": int(time.time() * 1000)
-        }
-        self._save_timers(timers)
-        print(f"Started feed on {side} side...")
-        return timers["feed"]
-
-    def stop_feed(self):
-        """
-        Stops the running feed timer and logs the session to Nara Baby.
-        
-        Returns:
-            str: The track ID of the logged feed, or None if no timer was running.
-        """
-        timers = self._load_timers()
-        if "feed" not in timers:
-            print("No feed is currently running.")
-            return None
-            
-        feed_data = timers.pop("feed")
-        self._save_timers(timers)
-        
-        begin_dt = feed_data["begin_dt"]
-        side = feed_data["side"]
-        end_dt = int(time.time() * 1000)
-        duration_ms = end_dt - begin_dt
-        
-        payload = {
-            "feedType": "BREAST",
-            "breastBeginSide": side,
-            "breastEndSide": side,
-        }
-        if side == "LEFT":
-            payload["breastLeftDuration"] = duration_ms
-        else:
-            payload["breastRightDuration"] = duration_ms
-            
-        track_id = self.log_activity("FEED", begin_dt=begin_dt, **payload)
-        print(f"Stopped feed! Duration: {duration_ms / 60000.0:.2f} minutes.")
-        return track_id
-
-    def start_sleep(self):
-        """
-        Starts a local sleep timer.
-        
-        Returns:
-            dict: The current sleep timer data.
-        """
-        timers = self._load_timers()
-        if "sleep" in timers:
-            print("A sleep session is already currently running!")
-            return timers["sleep"]
-            
-        timers["sleep"] = {
-            "begin_dt": int(time.time() * 1000)
-        }
-        self._save_timers(timers)
-        print("Started sleep timer...")
-        return timers["sleep"]
-
-    def stop_sleep(self):
-        """
-        Stops the running sleep timer and logs the session to Nara Baby.
-        
-        Returns:
-            str: The track ID of the logged sleep session, or None if no timer was running.
-        """
-        timers = self._load_timers()
-        if "sleep" not in timers:
-            print("No sleep session is currently running.")
-            return None
-            
-        sleep_data = timers.pop("sleep")
-        self._save_timers(timers)
-        
-        begin_dt = sleep_data["begin_dt"]
-        end_dt = int(time.time() * 1000)
-        duration_ms = end_dt - begin_dt
-        
-        track_id = self.log_sleep(begin_dt=begin_dt, end_dt=end_dt)
-        print(f"Stopped sleep! Duration: {duration_ms / 60000.0:.2f} minutes.")
-        return track_id
-
-    def start_pump(self):
-        """
-        Starts a local pump timer.
-        
-        Returns:
-            dict: The current pump timer data.
-        """
-        timers = self._load_timers()
-        if "pump" in timers:
-            print("A pump session is already currently running!")
-            return timers["pump"]
-            
-        timers["pump"] = {
-            "begin_dt": int(time.time() * 1000)
-        }
-        self._save_timers(timers)
-        print("Started pump timer...")
-        return timers["pump"]
-
-    def stop_pump(self, left_vol_floz=None, right_vol_floz=None):
-        """
-        Stops the running pump timer and logs the session to Nara Baby.
-        
-        Args:
-            left_vol_floz (float, optional): Volume pumped from left breast.
-            right_vol_floz (float, optional): Volume pumped from right breast.
-            
-        Returns:
-            str: The track ID of the logged pump session, or None if no timer was running.
-        """
-        timers = self._load_timers()
-        if "pump" not in timers:
-            print("No pump session is currently running.")
-            return None
-            
-        pump_data = timers.pop("pump")
-        self._save_timers(timers)
-        
-        begin_dt = pump_data["begin_dt"]
-        end_dt = int(time.time() * 1000)
-        duration_ms = end_dt - begin_dt
-        
-        track_id = self.log_pump(begin_dt=begin_dt, end_dt=end_dt, left_vol_floz=left_vol_floz, right_vol_floz=right_vol_floz)
-        print(f"Stopped pump! Duration: {duration_ms / 60000.0:.2f} minutes.")
-        return track_id
+    # Obsolete local timers removed to favor stateful Firebase real-time timers.

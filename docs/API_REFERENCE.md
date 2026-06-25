@@ -85,6 +85,37 @@ Log a manual breast feed session without needing to use a timer.
 api.log_breast_feed(side="RIGHT", duration_minutes=15)
 ```
 
+### Breast Feeds (Live Stateful Timers)
+
+If you are building an integration (like Home Assistant) and want the official Nara Baby app to show an actively ticking stopwatch on the user's phone, use the stateful timer methods. These methods push directly to Firebase and synchronize the UI live.
+
+**Methods:**
+- `start_breast_feed(side="LEFT")` -> Returns a `track_id`
+- `pause_breast_feed(track_id)`
+- `resume_breast_feed(track_id, side="RIGHT")`
+- `stop_breast_feed(track_id)`
+
+**Example:**
+```python
+# Starts a feed on the LEFT breast and makes the app UI tick
+track_id = api.start_breast_feed(side="LEFT")
+
+time.sleep(600)
+
+# Pauses the timer and saves the elapsed 10 minutes to the left breast
+api.pause_breast_feed(track_id)
+
+time.sleep(300)
+
+# Resumes the timer on the RIGHT breast! The app UI will show right breast ticking.
+api.resume_breast_feed(track_id, side="RIGHT")
+
+time.sleep(300)
+
+# Finalizes the track and stops all timers.
+api.stop_breast_feed(track_id)
+```
+
 ### Bottle Feeds
 
 Log a bottle feed of either formula or breast milk.
@@ -139,22 +170,7 @@ api.log_combo_feed(
 )
 ```
 
-### Breast Feed Timers
 
-Start a local timer to track active nursing sessions.
-
-**Methods:** 
-- `start_feed(side="LEFT")` (Accepts "LEFT", "RIGHT", or "BOTH")
-- `stop_feed()`
-
-**Example:**
-```python
-api.start_feed(side="LEFT")
-# ... time passes ...
-api.stop_feed() # Automatically calculates duration and logs to Firebase
-```
-
----
 
 ## 😴 Sleep
 
@@ -175,11 +191,20 @@ two_hours_ago = now - (7200 * 1000)
 api.log_sleep(begin_dt=two_hours_ago, end_dt=now, note="Great nap!")
 ```
 
-### Sleep Timers
+### Sleep Timers (Live Stateful)
+
+Start an actively ticking sleep timer on the user's phone.
 
 **Methods:** 
-- `start_sleep()`
-- `stop_sleep()`
+- `start_sleep()` -> Returns a `track_id`
+- `stop_sleep(track_id)`
+
+**Example:**
+```python
+track_id = api.start_sleep()
+time.sleep(3600)
+api.stop_sleep(track_id)
+```
 
 ---
 
@@ -222,11 +247,24 @@ api.log_diaper(pee=True, poop=True, blowout=True, color="Yellow", texture="Seedy
 api.log_pump(begin_dt=start_ms, end_dt=end_ms, left_vol_floz=2.5, right_vol_floz=3.0)
 ```
 
-### Pump Timers
+### Pump Timers (Live Stateful)
+
+Start an actively ticking breast pump timer on the user's phone.
 
 **Methods:** 
-- `start_pump()`
-- `stop_pump(left_vol_floz=None, right_vol_floz=None)`
+- `start_pump(side="LEFT")` -> Returns a `track_id`
+- `pause_pump(track_id)`
+- `resume_pump(track_id, side="RIGHT")`
+- `stop_pump(track_id, left_vol_floz=0, right_vol_floz=0)`
+
+**Example:**
+```python
+track_id = api.start_pump(side="LEFT")
+time.sleep(600)
+api.resume_pump(track_id, side="RIGHT")
+time.sleep(600)
+api.stop_pump(track_id, left_vol_floz=2.5, right_vol_floz=3.0)
+```
 
 ---
 
